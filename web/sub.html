@@ -126,7 +126,9 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;heigh
   padding:26px;text-align:center;line-height:1.9;font-size:12.5px;color:#D8D2C4;background:rgba(20,18,14,.96)}
 #pvErr[hidden]{display:none}
 #pvErr:not([hidden]){display:flex}
-.pvwrap .box{position:absolute;border:2px solid #C13B1B;background:rgba(193,59,27,.16);box-shadow:0 0 0 1px rgba(0,0,0,.5);display:none}
+.pvwrap .box{position:absolute;border:2px solid #C13B1B;background:rgba(193,59,27,.16);box-shadow:0 0 0 1px rgba(0,0,0,.5);display:none;
+  /* 关键：选区本身不吃鼠标事件，否则框内无法重新框选，必须先把光标移到框外才能再拖出来 */
+  pointer-events:none}
 .arearow{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:12px}
 .arealabel{font-size:11.5px;color:var(--dim);margin-right:2px}
 button.sm{font-size:12px;padding:5px 11px}
@@ -374,16 +376,29 @@ function paintArea(){
 /* ---------- 拖框 ---------- */
 (function(){
   const ov = $("#ov");
+  let prev = null;              // 按下前的选区，本次拖框无效时还原
   const rel = e => {
     const r = ov.getBoundingClientRect();
     return {x: e.clientX - r.left, y: e.clientY - r.top};
   };
+  const markPreset = name => document.querySelectorAll("[data-preset]")
+    .forEach(b => b.classList.toggle("on", b.dataset.preset === name));
+
   ov.addEventListener("mousedown", e => {
+    if(e.button !== 0) return;
     e.preventDefault();
     const p = rel(e);
+    // 每次框选都先取消之前的选区，松手时再确认本次选区
+    prev = {area: state.area, preset: state.preset};
+    state.area = null;
     state.drag = {x0: p.x, y0: p.y};
     state.preset = "custom";
-    document.querySelectorAll("[data-preset]").forEach(b => b.classList.remove("on"));
+    markPreset(null);
+    paintArea();                                   // 立刻隐藏旧框
+    const b = $("#box");
+    b.style.display = "block";
+    b.style.left = p.x + "px"; b.style.top = p.y + "px";
+    b.style.width = "0px"; b.style.height = "0px";
   });
   window.addEventListener("mousemove", e => {
     if(!state.drag) return;
@@ -403,10 +418,17 @@ function paintArea(){
     let x0 = Math.round(Math.min(state.drag.x0, p.x) * k), x1 = Math.round(Math.max(state.drag.x0, p.x) * k);
     let y0 = Math.round(Math.min(state.drag.y0, p.y) * k), y1 = Math.round(Math.max(state.drag.y0, p.y) * k);
     state.drag = null;
-    if((x1 - x0) < 8 || (y1 - y0) < 8){ setMsg("框太小了，重新拖一个", "err"); paintArea(); return; }
+    if((x1 - x0) < 8 || (y1 - y0) < 8){
+      setMsg("框太小了，重新拖一个", "err");
+      if(prev){ state.area = prev.area; state.preset = prev.preset; markPreset(prev.preset); }
+      prev = null;
+      paintArea();
+      return;
+    }
     x0 = Math.max(0, x0); y0 = Math.max(0, y0);
     x1 = Math.min(v.width, x1); y1 = Math.min(v.height, y1);
     state.area = {x0, y0, x1, y1};
+    prev = null;
     paintArea();
   });
   window.addEventListener("resize", paintArea);
