@@ -313,8 +313,16 @@ h1,h2,h3{font-family:var(--display);letter-spacing:.01em}
 <script>
 const $ = s => document.querySelector(s);
 const state = { video: null, area: null, preset: "bottom", out: "", running: false, timer: null, drag: null };
+/* 用户手动改过「入队区域」后，就不再自动跟随框选/预设 */
+let qAreaUserSet = false;
 
 function setMsg(t, cls){ const m = $("#msg"); m.textContent = t || ''; m.className = "msg " + (cls||""); }
+/* 轻提示：借页脚那行字，不额外加 DOM */
+function toast(msg, ms = 4200){
+  setMsg(msg, "ok");
+  clearTimeout(toast._h);
+  toast._h = setTimeout(() => { if($("#msg").textContent === msg) setMsg(""); }, ms);
+}
 
 async function api(path, body){
   const opt = body ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)} : {};
@@ -330,6 +338,7 @@ function applyPreset(name){
   const v = state.video;
   document.querySelectorAll("[data-preset]").forEach(b =>
     b.classList.toggle("on", b.dataset.preset === name));
+  syncQueueArea(name);
   if(name === "none"){
     state.area = null;
     paintArea();
@@ -340,6 +349,21 @@ function applyPreset(name){
   if(name === "bottom") state.area = {y0: Math.round(h * .70), y1: h, x0: 0, x1: w};
   if(name === "top")    state.area = {y0: 0, y1: Math.round(h * .30), x0: 0, x1: w};
   paintArea();
+}
+
+/* 「入队区域」默认是全帧自动，会让拖出来的框白拖：用户一框选/选预设就自动跟随。
+   手动改过下拉框之后不再自动跟随（qAreaUserSet）。 */
+const QAREA_LABEL = {none:"全帧自动", bottom:"底部 30%", top:"顶部 30%", custom:"跟随当前框选"};
+function syncQueueArea(presetName){
+  if(qAreaUserSet) return;
+  const sel = document.getElementById("qArea");
+  if(!sel) return;
+  const target = (presetName === "bottom" || presetName === "top" || presetName === "none")
+    ? presetName : "custom";
+  if(sel.value === target) return;
+  sel.value = target;
+  try{ localStorage.setItem("sub_qarea", target); }catch(e){}
+  toast("入队区域已同步为「" + QAREA_LABEL[target] + "」，这次就按它处理");
 }
 
 function areaStr(){
@@ -430,6 +454,7 @@ function paintArea(){
     state.area = {x0, y0, x1, y1};
     prev = null;
     paintArea();
+    syncQueueArea("custom");   // 拖了框就别再用「全帧自动」把框丢掉
   });
   window.addEventListener("resize", paintArea);
 })();
@@ -693,6 +718,7 @@ try{
   if(saved && [...qAreaSel.options].some(o => o.value === saved)) qAreaSel.value = saved;
 }catch(e){}
 qAreaSel.addEventListener("change", ()=>{
+  qAreaUserSet = true;              // 用户自己定了，就不再自动跟随
   try{ localStorage.setItem("sub_qarea", qAreaSel.value); }catch(e){}
   if(qAreaSel.value === "custom" && !state.area){
     setMsg("还没在预览里框选，这批会按全帧自动处理", "err");
