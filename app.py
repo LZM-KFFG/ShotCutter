@@ -3638,9 +3638,22 @@ class Handler(BaseHTTPRequestHandler):
             if fdirs:
                 p["folders"] = fdirs
             scope_dirs = fdirs or (p.get("folders") or [])
+            # 文件夹里残留着上一个品的目录时（品名腰果、目录木耳），先按品名从池子里换回来，
+            # 别把错的范围写进脚本——分镜对齐就是照这份范围挑镜头的。
+            _pool = pipe.pool_list()
+            _items, _sc, _note, _sw = pipe.scope_product_fix(
+                product.get("name") or p.get("name") or "", _pool, scope_dirs,
+                pipe.scope_items(_pool, scope_dirs))
+            if _sw:
+                scope_dirs = _sc
+                p["folders"] = list(scope_dirs)
             tags = []
-            for it in pipe.scope_items(pipe.pool_list(), scope_dirs):
+            for it in (_items if _sw else pipe.scope_items(_pool, scope_dirs)):
                 tags.extend(it.get("tags") or [])
+            if _note:
+                job_note = _note
+            else:
+                job_note = ""
 
             job = new_job("script", 1)
 
@@ -3656,9 +3669,12 @@ class Handler(BaseHTTPRequestHandler):
                 p["scripts"] = r["scripts"]
                 p["active"] = 0
                 pipe.project_save(p)
-                job["result"] = {"mode": r["mode"], "note": r["note"], "count": len(r["scripts"])}
+                job["result"] = {"mode": r["mode"], "note": r["note"], "count": len(r["scripts"]),
+                                 "scope_note": job_note}
                 job["message"] = "生成 %d 条脚本（%s）" % (
                     len(r["scripts"]), "大模型" if r["mode"] == "llm" else "模板")
+                if job_note:
+                    job["message"] += "；" + job_note
                 if r.get("cancelled"):
                     job["state"] = "cancel"
                     job["message"] = r.get("note") or "已停止"

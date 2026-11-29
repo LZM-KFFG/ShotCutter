@@ -2970,10 +2970,65 @@ def _dirs_of_paths(paths) -> list[str]:
     return out
 
 
+def _product_dir(path) -> str:
+    """这条素材属于哪个商品目录：`…\\<品名>\\素材\\…` 里「素材」的上一级。
+
+    切割器导出的镜头是 `<品名>\\素材\\镜头切片\\1\\1_001.mp4` 这种多一层的结构，
+    按「往上两级」算会认成「镜头切片」这个切片目录名，品名就永远对不上。
+    """
+    try:
+        parts = Path(str(path or "")).parts
+    except (OSError, ValueError):
+        return ""
+    for i in range(len(parts) - 1, 0, -1):
+        if parts[i] == "素材":
+            return str(Path(*parts[:i]))
+    return str(Path(*parts[:-2])) if len(parts) >= 3 else ""
+
+
+def _item_products(items) -> list[str]:
+    """这批素材各自属于哪个商品目录（素材目录的上一级）。"""
+    out: list[str] = []
+    for it in items or []:
+        prod = Path(_product_dir(it.get("path")) or "")
+        if prod.name and len(prod.name) >= 2 and prod.name not in out:
+            out.append(prod.name)
+    return out
+
+
+def scope_product_fix(name: str, pool: list[dict], scope, items) -> tuple[list[dict], list, str, bool]:
+    """品名和素材范围对不上时，改用池子里这个品名的素材。
+
+    素材池是全局仓库，几个商品混着放。文件夹框里残留着上一个品的目录时
+    （品名腰果、目录却是木耳），对齐会一声不响地出一批别的商品的画面。
+    这里按品名兜一次：池子里唯一命中这个品名的商品目录就换过去；
+    命中不了就原样跑，但把话说明白让人自己去改文件夹。
+
+    返回 (素材, 范围, 提示文字, 是否换过范围)。
+    """
+    name = str(name or "").strip()
+    prods = _item_products(items)
+    if not name or not prods:
+        return items, scope, "", False
+    if any(p in name or name in p for p in prods):
+        return items, scope, "", False
+
+    alt = guess_scope(name, pool)
+    hit = _match_roots(pool, _scope_roots(alt)) if alt else []
+    if hit:
+        return hit, alt, (
+            "素材文件夹指向「%s」，和品名「%s」对不上——已改用素材池里%s的素材（%d 条）。"
+            "文件夹填错了就在第 1 步改掉。" % ("、".join(prods), name, name, len(hit))), True
+    return items, scope, (
+        "素材文件夹指向「%s」，和品名「%s」对不上，池子里也没找到唯一的%s素材——"
+        "先按原范围跑了，确认一下第 1 步的文件夹是不是填串了。" % ("、".join(prods), name, name)), False
+
+
 def guess_scope(name: str, items: list[dict]) -> list[str]:
     """项目没记范围时，按品名猜一次商品目录（「柿饼」项目只挑柿饼那批素材）。
 
-    只在池子已有的商品目录里找：目录名的上一级出现在品名里就算命中。
+    只在池子已有的商品目录里找：目录名和品名互相包含就算命中（「紫皮腰果」也能
+    认出「腰果」目录，「木耳」也能认出「黑木耳」）。
     命中多个说明品名同时提到几样东西，猜不准——直接返回空让上层报错，
     绝不拿整池去凑。
     """
@@ -2982,12 +3037,10 @@ def guess_scope(name: str, items: list[dict]) -> list[str]:
         return []
     hits, seen = [], set()
     for it in items:
-        try:
-            par = Path(str(it.get("path") or "")).parent
-        except OSError:
+        prod = Path(_product_dir(it.get("path")) or "")
+        if not prod.name or len(prod.name) < 2:
             continue
-        prod = par.parent
-        if not prod.name or len(prod.name) < 2 or prod.name not in name:
+        if not (prod.name in name or name in prod.name):
             continue
         key = str(prod).lower()
         if key not in seen:
@@ -3035,18 +3088,30 @@ def align(project: dict, script: dict, cfg: dict, seed: int | None = None,
         raise RuntimeError("这条脚本没记录素材来源。先在「加入素材」里填/选这次要用的文件夹，"
                            "再重新出一次方案——否则会从整个素材池里挑，容易混进别的商品")
     items, used_scope, upgraded = resolve_scope(pool, scope)
+    scope_note = ""
+    _pname = str((project or {}).get("name") or script.get("title") or "").strip()
     if not items:
         # 范围写死了但池子里已经没这批素材（换了商品、旧目录被清掉）：
         # 按品名再认一次，唯一命中就用。否则批量出片会卡在「范围内没有素材」，
         # 而人明明已经把新素材扫进池子了。
-        alt = guess_scope((project or {}).get("name") or script.get("title"), pool)
+        alt = guess_scope(_pname, pool)
         if alt and _scope_roots(alt) != _scope_roots(scope):
             hit = _match_roots(pool, _scope_roots(alt))
             if hit:
+                old_name = Path(scope[0]).name if scope else ""
                 items, scope, used_scope, upgraded, guessed = hit, alt, alt, False, True
+                scope_note = ("素材文件夹「%s」里已经没有素材了，按品名「%s」改用素材池里的素材（%d 条）。"
+                              % (old_name, _pname, len(hit)))
     if not items:
         raise RuntimeError("素材范围里没有素材了（%s）。检查文件夹还在不在，或重新出一次方案"
                            % "、".join(scope[:2]))
+    # 品名兜底：文件夹里残留着上一个品的目录时，按品名从池子里换回来（文件夹只能收窄范围，不能换商品）
+    items, _scope2, _note2, _switched = scope_product_fix(_pname, pool, scope, items)
+    if _switched:
+        scope = _scope2
+        used_scope, upgraded = scope, False
+    if _note2:
+        scope_note = (scope_note + " " if scope_note else "") + _note2
     if upgraded:
         # 填的是素材目录下的子目录（比如「镜头切片」），池子里的条目其实指向原视频，
         # 已经把范围修正成上级目录，这里固化下来，免得每次对齐都重新推一遍。
@@ -3182,6 +3247,8 @@ def align(project: dict, script: dict, cfg: dict, seed: int | None = None,
             "dirs": sorted(src_dirs),
             "scope": scope, "guessed": guessed,   # 这次用的素材范围；guessed=按品名猜的
             "scope_upgraded": upgraded,           # 填的是子目录，已按上级素材目录出片
+            "scope_note": scope_note,             # 品名和文件夹对不上时的说明（空=没毛病）
+            "scope_products": _item_products(items),   # 这批素材实际属于哪个品名
         },
         "at": time.time(),
     }
