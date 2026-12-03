@@ -121,5 +121,77 @@ check("范围已修正为上级目录", used == [CASHEW], str(used))
 empty, _used2, up2 = pipe.resolve_scope(ITEMS, [r"D:\不存在的目录\素材"])
 check("上级目录也没有就返回空", empty == [] and up2 is False)
 
+print("10) hint 是长词、tag 是短词 → 必须认得出（「展示细节」vs「展示」）")
+TWO = [
+    {"id": "s1", "path": CASHEW + "\\s1.mp4", "name": "s1.mp4", "dur": 6.0,
+     "start": 0.0, "index": 0, "tags": ["展示", "厨房"], "tagged": True},
+    {"id": "s2", "path": CASHEW + "\\s2.mp4", "name": "s2.mp4", "dur": 6.0,
+     "start": 0.0, "index": 1, "tags": ["户外", "人物"], "tagged": True},
+]
+pipe.pool_list = lambda only_tagged=False: [dict(x) for x in TWO]
+w, b = pipe._tag_pack(("展示", "厨房"))
+check("长词命中短 tag", pipe._rel("展示细节", w, b) == 1.0)
+check("不沾的词不乱认", pipe._rel("户外", w, b) == 0.0)
+s10 = mk_script([CASHEW])          # 两句 hint 都是「展示细节」
+plan10 = pipe.align({"id": "t7", "folders": [CASHEW]}, s10, CFG)
+check("首镜挑到「展示」那条", plan10["clips"][0]["item_id"] == "s1",
+      plan10["clips"][0]["item_id"])
+
+print("11) 换一个不重复：候选轮完一圈才回到最优")
+THREE = [item("d%d" % i, CASHEW, "d%d.mp4" % i) for i in range(3)]
+pipe.pool_list = lambda only_tagged=False: [dict(x) for x in THREE]
+s11 = mk_script([CASHEW])
+pipe.align({"id": "t8", "folders": [CASHEW]}, s11, CFG)
+got = [s11["plan"]["clips"][0]["item_id"]]
+for _ in range(2):
+    got.append(pipe.swap_clip({"id": "t8"}, s11, 0, CFG)["item_id"])
+check("连换三次拿到三条不同素材", len(set(got)) == 3, str(got))
+last = pipe.swap_clip({"id": "t8"}, s11, 0, CFG)
+check("轮完一圈有提示", bool(last.get("note")), str(last.get("note")))
+check("换过自动上锁", last.get("lock") is True)
+
+print("12) 锁住的镜头，「自动对齐」不覆盖")
+MANY12 = [item("e%02d" % i, CASHEW, "e%02d.mp4" % i) for i in range(12)]
+pipe.pool_list = lambda only_tagged=False: [dict(x) for x in MANY12]
+s12 = mk_script([CASHEW])
+pipe.align({"id": "t9", "folders": [CASHEW]}, s12, CFG)
+pipe.lock_clip({"id": "t9"}, s12, 0, True)
+fixed = s12["plan"]["clips"][0]
+fixed_id, fixed_ss = fixed["item_id"], fixed["ss"]
+plan12 = pipe.align({"id": "t9", "folders": [CASHEW]}, s12, CFG, seed=99)
+kept = s12["plan"]["clips"][0]
+check("锁定的一镜素材没变", kept["item_id"] == fixed_id, kept["item_id"])
+check("取用起点也没变", abs(kept["ss"] - fixed_ss) < 0.01, "%s vs %s" % (kept["ss"], fixed_ss))
+check("标记为锁定", kept.get("lock") is True)
+check("stats 记录锁定数", plan12["stats"]["locked"] == 1, str(plan12["stats"].get("locked")))
+pipe.lock_clip({"id": "t9"}, s12, 0, False)
+check("解锁后标记清掉", s12["plan"]["clips"][0].get("lock") is False)
+
+
+print("13) 素材池偏短 → 镜头跟着收紧，不靠慢放/定格硬凑")
+def short(i, dur, tags=("展示细节", "厨房")):
+    return {"id": "f%d" % i, "path": CASHEW + "\\f%d.mp4" % i, "name": "f%d.mp4" % i,
+            "dur": dur, "start": 0.0, "index": i, "tags": list(tags), "tagged": True}
+
+SHORT = [short(i, 0.9 + 0.2 * i) for i in range(6)]      # 0.9 ~ 1.9 秒
+pipe.pool_list = lambda only_tagged=False: [dict(x) for x in SHORT]
+s13 = mk_script([CASHEW])                                 # 两句各 3 秒
+plan13 = pipe.align({"id": "t10", "folders": [CASHEW]}, s13, CFG)
+ratios = [c["dur"] / c["src"] for c in plan13["clips"] if float(c.get("src") or 0) > 0]
+mx13 = float(CFG["video"].get("max_slow") or 2.0)
+check("一个定格镜头都没有", all(r <= mx13 for r in ratios), str([round(r, 2) for r in ratios]))
+check("也不再靠慢放硬凑", all(r <= 1.05 for r in ratios), str([round(r, 2) for r in ratios]))
+
+print("13b) 整池都极短（0.6 秒）→ 宁可变多镜头，也不定格")
+TINY = [short(i, 0.6) for i in range(6)]
+pipe.pool_list = lambda only_tagged=False: [dict(x) for x in TINY]
+s13b = mk_script([CASHEW])
+plan13b = pipe.align({"id": "t11", "folders": [CASHEW]}, s13b, CFG)
+ratios2 = [c["dur"] / c["src"] for c in plan13b["clips"] if float(c.get("src") or 0) > 0]
+check("镜头数变多了", len(plan13b["clips"]) > len(plan13["clips"]),
+      "%d vs %d" % (len(plan13b["clips"]), len(plan13["clips"])))
+check("仍然没有定格", all(r <= mx13 for r in ratios2), str([round(r, 2) for r in ratios2]))
+
+
 print("\n结果：" + ("全部通过" if ok else "有失败项"))
 sys.exit(0 if ok else 1)

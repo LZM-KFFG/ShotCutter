@@ -3756,6 +3756,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": str(exc)}, 400)
             return
 
+        if u.path == "/api/pipe/lock":
+            # 锁住的镜头「自动对齐」不覆盖。换镜头会自动上锁，这里是手动开关。
+            p, s, err = _pipe_get(payload.get("pid"), payload.get("idx"))
+            if err:
+                self._json({"error": err}, 400)
+                return
+            try:
+                c = pipe.lock_clip(p, s, int(payload.get("clip") or 0),
+                                   bool(payload.get("lock", True)))
+                pipe.project_save(p)
+                self._json({"ok": True, "clip": c})
+            except Exception as exc:  # noqa: BLE001
+                self._json({"error": str(exc)}, 400)
+            return
+
         if u.path == "/api/pipe/compose":
             p, s, err = _pipe_get(payload.get("pid"), payload.get("idx"))
             if err:

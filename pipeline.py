@@ -31,6 +31,7 @@ import urllib.request
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 # ---------------------------------------------------------------- 基础设施
@@ -92,6 +93,10 @@ DEFAULT_CFG = {
         # tail_hold：片尾留白秒数。话说完立刻切太生硬，默认多留 0.6 秒画面。
         "tail_hold": 0.6,
         "fit": "cover", "shot": 2.2, "min_shot": 1.0, "max_shot": 4.5,
+        # shot_fit：镜头时长跟着素材池的实际长度走（按中位长度收回 target）。
+        # 素材池全是 1.3 秒切片时硬按 2.2 秒切，每镜都得慢放 1.7 倍，画面发飘；
+        # 素材够长的项目不会被改动。想要固定节奏就关掉它。
+        "shot_fit": True,
         "subtitle": True, "sub_font": "Microsoft YaHei", "sub_size": 62,
         "sub_margin": 0.17, "sub_outline": 3.2, "hook": True, "sub_max_chars": 14,
         "hook_text": "", "hook_dur": 3.2, "hook_size": 0,
@@ -2820,6 +2825,40 @@ def _blob(item: dict) -> str:
     return (item.get("text") or "") + " " + " ".join(item.get("tags") or [])
 
 
+def _bg(w: str) -> frozenset:
+    """一个词的所有二字片段。中文没有空格，靠这个认「展示细节」和「展示」是同一件事。"""
+    return frozenset(w[i:i + 2] for i in range(len(w) - 1))
+
+
+@lru_cache(maxsize=8192)
+def _tag_pack(tags: tuple) -> tuple[frozenset, frozenset]:
+    """把一条素材的标签预先拆成（词表, 二字片段表），同一批候选反复打分时不用重算。"""
+    words = frozenset(t for t in tags if len(t) >= 2)
+    bags: set = set()
+    for t in words:
+        bags |= _bg(t)
+    return words, frozenset(bags)
+
+
+def _rel(k: str, words: frozenset, bags: frozenset) -> float:
+    """hint 里的一个词命中素材标签的程度：1=全中，0.5=二字片段对上一半，0=不沾。
+
+    hint 是人话（LLM 写的「展示细节」「拆箱第一眼」），tags 是视觉模型的短词
+    （「展示」「开箱」）。以前只做单向子串判断，"展示细节" 永远匹配不上 "展示"，
+    一条内容完全对的素材只能拿 0 分，被随机抖动压过去——这是「明明有素材却挑得不像」
+    的主因。现在长词短词互相能认，半个词对上也算半分。
+    """
+    if not k:
+        return 0.0
+    if k in words or any(k in t or t in k for t in words):
+        return 1.0
+    kb = _bg(k)
+    if not kb or not bags:
+        return 0.0
+    hit = len(kb & bags)
+    return 0.5 if hit >= max(1, (len(kb) + 1) // 2) else 0.0
+
+
 def _candidates(items: list[dict], keys: list[str]) -> list[dict]:
     """先挑"内容对得上"的素材，对得上的排在前面，其余垫后。
 
@@ -2853,7 +2892,7 @@ def _pic_len(item: dict) -> float:
 
 
 def _score(item: dict, keys: list[str], usage: dict, want: float, last: dict | None,
-           used_sem: set | None = None) -> float:
+           used_sem: set | None = None, slow_max: float = 2.0) -> float:
     """给一个素材打分。
 
     景别单独加权：讲细节配个全景、讲场景配个特写，比配错场景更出戏，所以
@@ -2864,9 +2903,15 @@ def _score(item: dict, keys: list[str], usage: dict, want: float, last: dict | N
     sem = _sem_tags(item)
     scene = _scene_tags(item)
     blob = _blob(item)
+    words, bags = _tag_pack(tuple(item.get("tags") or ()))
     s = 0.0
     want_shot = {k for k in keys if k in SHOT_WORDS}
-    s += sum(2.2 for k in keys if k not in SHOT_WORDS and k in blob)
+    for k in keys:
+        if k in SHOT_WORDS:
+            continue
+        # 原文里能直接搜到就满分；搜不到再按「同一个词的不同说法」给半分。
+        # 只认字面会让「展示细节」和「展示」互相看不见，素材挑得莫名其妙。
+        s += 2.2 if k in blob else 2.2 * _rel(k, words, bags)
     if want_shot:
         if want_shot & sem:
             s += 4.2
@@ -2886,6 +2931,11 @@ def _score(item: dict, keys: list[str], usage: dict, want: float, last: dict | N
         # 同一句候选全都短时，缺得最多的那个罚得最狠，仍然会挑最长的来用。
         gap_ratio = min(1.0, max(0.0, (want - avail) / max(0.15, want)))
         s -= 8.0 + gap_ratio * 10.0
+        # 慢放顶到上限还补不齐 = 成片里这一镜的尾巴要复制末帧定住。
+        # 定格比慢放刺眼得多（画面直接不动），所以这类候选再压 30 分：
+        # 只有整句候选全都不够长时它才会被选中，正常情况一律让位给够长的素材。
+        if avail < want / max(1.0, slow_max):
+            s -= 30.0
     s -= usage.get(item["id"], 0) * 2.6
     if last:
         if item["path"] == last["path"] and abs(item["index"] - last.get("index", 0)) <= 1:
@@ -3122,7 +3172,24 @@ def align(project: dict, script: dict, cfg: dict, seed: int | None = None,
     target_shot = float(v.get("shot") or 2.2)
     min_shot = float(v.get("min_shot") or 1.0)
     max_shot = float(v.get("max_shot") or 4.5)
+    try:
+        slow_max = max(1.0, min(4.0, float(v.get("max_slow") or 2.0)))
+    except (TypeError, ValueError):
+        slow_max = 2.0
     total = float(tts.get("total") or sents[-1]["end"])
+
+    # 镜头时长跟着手里的素材走。素材池是按场景切的，中位长度常常只有 1.3 秒，
+    # 硬按 2.2 秒切，每一镜都欠将近一秒，合成端只能慢放 1.7 倍——画面发飘、
+    # 帧数看着只剩一半，这才是「看着不顺」的真正来源。这里把目标时长收回到
+    # 素材给得出的范围（留 5% 余量），素材够长的项目 target 不变，手感不受影响。
+    # 原声直剪不参与：那条路线必须一句一镜，切碎了嘴型立刻对不上。
+    if v.get("shot_fit", True) and script.get("route") != "source":
+        lens = sorted(_pic_len(it) for it in items)
+        if lens:
+            med = lens[len(lens) // 2]
+            fit = min(max_shot, max(min_shot, med * 1.05))
+            if fit < target_shot:
+                target_shot = round(fit, 2)
 
     # used 由批量渲染传进来：前面几条片子用过的素材在这里继续扣分，
     # 一批里几条片才不会从头到尾都是同一批镜头。
@@ -3131,6 +3198,19 @@ def align(project: dict, script: dict, cfg: dict, seed: int | None = None,
     path_use: dict[str, int] = {}    # 同一个视频文件用了几次（不同区间也算）
     clips: list[dict] = []
     last = None
+
+    # 上一版的分镜表：带 lock 的镜头原样保留，自动对齐只重挑没锁的。
+    # 按文本索引而不是按序号——重配音后句子可能增删，序号会整体错位。
+    olds_by_text: dict[str, list] = {}
+    olds_by_sent: dict[int, list] = {}
+    for oc in ((script.get("plan") or {}).get("clips") or []):
+        olds_by_text.setdefault(str(oc.get("text") or "").strip(), []).append(oc)
+        olds_by_sent.setdefault(int(oc.get("sentence") or 0), []).append(oc)
+    for arr in list(olds_by_text.values()) + list(olds_by_sent.values()):
+        arr.sort(key=lambda x: float(x.get("start") or 0))
+    item_by_id = {it["id"]: it for it in items}
+    locked_n = 0
+
     base_seed = hash(script.get("title", "")) & 0xFFFF
     rnd = random.Random(base_seed if seed is None else (base_seed ^ (int(seed) * 7919)) & 0x7FFFFFFF)
 
@@ -3149,21 +3229,60 @@ def align(project: dict, script: dict, cfg: dict, seed: int | None = None,
         keys = _keys(s.get("hint") or _hint_of(script, si, s.get("text", "")))
         picks = _candidates(items, keys)
         # 素材普遍偏短时，别硬要一个 2.9 秒的镜头：手里最长只有 1.5 秒，
-        # 多出来的那截只能靠定格（画面卡住）或 2 倍慢放凑。多切一刀，
-        # 让每镜落在素材的真实长度附近，画面才是动的。
-        best_avail = max([float(it.get("dur") or 0.0) for it in picks] or [0.0])
-        if best_avail > 0.2:
-            while (dur / n > best_avail * 1.3 and n < 14
+        # 多出来的那截只能靠慢放或定格凑。多切一刀，让每镜落在素材的真实长度附近。
+        # 阈值用 max_slow 而不用固定的 1.3：慢放顶到上限还补不齐就是定格，
+        # 而 1.3 倍容忍本身就在制造慢放（正是「画面发飘」的来源）。
+        best_avail = max([_pic_len(it) for it in picks] or [0.0])
+        # 阈值贴着 best_avail 走（留 2% 余量）：多切一刀换掉一次慢放是划算的。
+        # 慢放哪怕只有 1.3 倍，30fps 实际只有 23 帧有效，快节奏带货片里看得出来。
+        # n 有 min_shot 和 14 刀上限兜着，不会切到碎得没法看。
+        # 原声直剪不切：画面和口型是同步的，多切一刀就得从别的原片取画面，嘴型立刻对不上。
+        if best_avail > 0.2 and script.get("route") != "source":
+            while (dur / n > best_avail * 1.02 and n < 14
                    and dur / (n + 1) >= max(min_shot, 0.9)):
                 n += 1
         seg = dur / n
         first = True
         used_sem: set = set()
+        olds = (olds_by_text.get(str(s.get("text") or "").strip())
+                or olds_by_sent.get(si) or [])
         for k in range(n):
+            # 锁定的镜头直接沿用。素材还在本片范围里（items 已按范围过滤）就放回去，
+            # 时长跟着新句长走（改语速、改文案都跟得上），取用起点尽量不动。
+            prev = olds[k] if k < len(olds) else None
+            if prev and prev.get("lock"):
+                pit = item_by_id.get(prev.get("item_id"))
+                if pit:
+                    avail = _pic_len(pit)
+                    ss = float(prev.get("ss") or 0.0)
+                    if avail >= seg:
+                        ss = min(max(0.0, ss), max(0.0, avail - seg))
+                        src = round(seg, 3)
+                    else:
+                        back = min(seg - avail, ss)
+                        ss = round(ss - back, 3)
+                        src = round(avail + back, 3)
+                    usage[pit["id"]] = usage.get(pit["id"], 0) + 1
+                    usage["p:" + pit["path"]] = usage.get("p:" + pit["path"], 0) + 1
+                    local[pit["id"]] = local.get(pit["id"], 0) + 1
+                    path_use[pit["path"]] = path_use.get(pit["path"], 0) + 1
+                    used_sem |= _scene_tags(pit)
+                    clips.append({
+                        "sentence": si, "text": s["text"], "start": round(st + k * seg, 3),
+                        "dur": round(seg, 3), "kind": "video", "path": pit["path"],
+                        "ss": round(ss, 3), "src": round(src, 3), "want": round(seg, 3),
+                        "item_id": pit["id"], "item_name": pit["name"],
+                        "tags": pit.get("tags") or [], "first": first,
+                        "lock": True, "seen": prev.get("seen") or [],
+                    })
+                    last = pit
+                    first = False
+                    locked_n += 1
+                    continue
             pick = None
             best = -1e9
             for it in picks:
-                sc = _score(it, keys, usage, seg, last, used_sem)
+                sc = _score(it, keys, usage, seg, last, used_sem, slow_max)
                 # 同一条视频反复出现（哪怕是不同区间）看着就像卡带，用过就压一档；
                 # 批量渲染时 used 是共用的，所以后面几条片也会避开前面用过的机位。
                 pk = "p:" + it["path"]
@@ -3199,6 +3318,7 @@ def align(project: dict, script: dict, cfg: dict, seed: int | None = None,
                 "ss": ss, "src": src, "want": round(seg, 3),
                 "item_id": pick["id"], "item_name": pick["name"],
                 "tags": pick.get("tags") or [], "first": first,
+                "lock": False, "seen": [],
             })
             last = pick
             first = False
@@ -3237,6 +3357,18 @@ def align(project: dict, script: dict, cfg: dict, seed: int | None = None,
         except OSError:
             continue
 
+    # 成片体感指标：几个镜头要慢放、几个会定格（慢放顶到上限还补不齐）。
+    # 放在 stats 里让页面直接看得见，不用渲染完才发现画面在飘。
+    slow_n = freeze_n = 0
+    for c in clips:
+        src = float(c.get("src") or 0)
+        want = float(c.get("dur") or 0)
+        if src <= 0.01 or want <= src * 1.02:
+            continue
+        slow_n += 1
+        if want > src * slow_max:
+            freeze_n += 1
+
     plan = {
         "clips": clips, "total": round(sum(c["dur"] for c in clips), 3),
         "audio": tts.get("audio"), "shot": target_shot,
@@ -3244,6 +3376,8 @@ def align(project: dict, script: dict, cfg: dict, seed: int | None = None,
             "clips": len(clips), "materials": len({c["item_id"] for c in clips}),
             "reuse": max(local.values()) if local else 0,
             "pool": len(items),
+            "locked": locked_n,
+            "slow": slow_n, "freeze": freeze_n,
             "dirs": sorted(src_dirs),
             "scope": scope, "guessed": guessed,   # 这次用的素材范围；guessed=按品名猜的
             "scope_upgraded": upgraded,           # 填的是子目录，已按上级素材目录出片
@@ -3271,20 +3405,36 @@ def swap_clip(project: dict, script: dict, clip_index: int, cfg: dict) -> dict:
         raise RuntimeError("这条素材所在的目录里没有别的素材可换"
                            "（或目录已不在素材池里）")
     keys = _keys(_hint_of(script, cur.get("sentence", 0), cur.get("text", "")))
-    ranked = sorted(items, key=lambda it: -_score(it, keys, {}, cur["want"], None))
+    try:
+        slow_max = max(1.0, min(4.0, float((cfg or {}).get("video", {}).get("max_slow") or 2.0)))
+    except (TypeError, ValueError):
+        slow_max = 2.0
+    ranked = sorted(items, key=lambda it: -_score(it, keys, {}, cur["want"], None, None, slow_max))
     # 只剩它自己时换个头就是原片，用户点了跟没点一样——直接说明情况
     if len(ranked) < 2:
         raise RuntimeError("这条素材所在的目录里没有别的素材可换"
                            "（或目录已不在素材池里）")
-    ids = [it["id"] for it in ranked]
-    try:
-        pos = ids.index(cur["item_id"])
-    except ValueError:
-        pos = -1
-    nxt = ranked[(pos + 1) % len(ranked)] if ranked else None
-    if not nxt:
-        raise RuntimeError("没有别的素材可换")
-    avail = nxt["dur"]
+    ids = {it["id"] for it in ranked}
+    cur_id = cur.get("item_id")
+    # 换过的候选记在镜头自己身上。以前是「当前下标 +1」取模：候选只有三条时，
+    # 点第四次就绕回第一次换的那条，用户会以为按钮没生效，实际是重复了。
+    # 现在按分数往下走、跳过换过的，全轮完一圈才回到最优那条并说明。
+    seen = [x for x in (cur.get("seen") or []) if x in ids]
+    # 当前这条也算「看过了」：不记的话换出去之后，它作为分数最高的候选
+    # 会在下一次点「换一个」时被队列首挑回来，看着就像按钮原地打转。
+    if cur_id in ids and cur_id not in seen:
+        seen.append(cur_id)
+    picked = set(seen)
+    queue = [it for it in ranked if it["id"] not in picked]
+    note = ""
+    if queue:
+        nxt = queue[0]
+    else:
+        nxt = next((it for it in ranked if it["id"] != cur_id), ranked[0])
+        seen = []
+        note = "这条镜头的候选都换过一遍了，回到最合适的一条"
+    seen.append(nxt["id"])
+    avail = _pic_len(nxt)
     seg = cur["want"]
     if avail >= seg:
         cur["ss"] = round(nxt["start"] + max(0.0, (avail - seg) / 2), 3)
@@ -3296,8 +3446,34 @@ def swap_clip(project: dict, script: dict, clip_index: int, cfg: dict) -> dict:
         cur["src"] = round(avail + back, 3)
     cur["path"], cur["item_id"], cur["item_name"] = nxt["path"], nxt["id"], nxt["name"]
     cur["tags"] = nxt.get("tags") or []
+    cur["seen"] = seen[-12:]
+    # 手动换过的镜头自动锁住。不锁的话一按「自动对齐」就被重挑覆盖，
+    # 调了半天的镜头白调——这是分镜环节最容易被骂的一点。
+    cur["lock"] = True
+    if note:
+        cur["note"] = note
+    else:
+        cur.pop("note", None)
     script["plan"] = plan
     return cur
+
+
+def lock_clip(project: dict, script: dict, clip_index: int, locked: bool = True) -> dict:
+    """锁住 / 解锁一个镜头。
+
+    锁住的镜头在「自动对齐」时原样保留（素材还在本片范围里的前提下），
+    只有解锁后才会被重挑。手调了十几个镜头、按一次对齐全被冲掉，
+    是分镜环节最招人烦的地方——锁就是给这件事留的开关。
+    """
+    plan = script.get("plan") or {}
+    clips = plan.get("clips") or []
+    if not (0 <= int(clip_index) < len(clips)):
+        raise RuntimeError("镜头序号越界")
+    c = clips[int(clip_index)]
+    c["lock"] = bool(locked)
+    if not locked:
+        c.pop("note", None)
+    return c
 
 
 def _hint_of(script: dict, si: int, text: str = "") -> str:

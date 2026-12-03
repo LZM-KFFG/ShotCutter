@@ -179,6 +179,9 @@ button.sm{font-size:12px;padding:5px 10px}
 .shots tr:hover td{background:#E4DFD1}
 .shots img{width:76px;height:44px;object-fit:cover;border-radius:5px;background:#DDD8CB;display:block}
 .shots button{white-space:nowrap}
+.shots tr.locked td{background:rgba(62,122,78,.07)}
+.shots tr.locked td:first-child{box-shadow:inset 3px 0 0 var(--ok)}
+.shots tr.locked:hover td{background:rgba(62,122,78,.13)}
 .tc{font:11px var(--mono);color:var(--muted);white-space:nowrap}
 /* ---------- 成片列表 ---------- */
 .ol td{padding:7px 8px}
@@ -558,7 +561,7 @@ h1,h2,h3{font-family:var(--display);letter-spacing:.01em}
     <div class="card">
       <div class="row">
         <div style="flex:1">
-          <h2 style="margin:0">分镜对齐 <span class="hint">按句子时长找镜头，不是把素材拼满；可用「换一个」手动调</span></h2>
+          <h2 style="margin:0">分镜对齐 <span class="hint">按句子时长找镜头，不是把素材拼满；「换一个」手动调，换过会自动锁定</span></h2>
         </div>
         <button class="g" id="btn-align">自动对齐</button>
         <button class="b" id="btn-batch" title="把选中的脚本一次走完配音、分镜、合成">批量出片</button>
@@ -569,6 +572,8 @@ h1,h2,h3{font-family:var(--display);letter-spacing:.01em}
         <div><b id="k-mats">0</b>用到的素材</div>
         <div><b id="k-total">0s</b>成片时长</div>
         <div><b id="k-reuse">0</b>最多复用</div>
+        <div><b id="k-lock">0</b>已锁镜头</div>
+        <div><b id="k-slow">0/0</b>慢放 / 定格</div>
       </div>
       <div id="shots-wrap" style="margin-top:12px;max-height:60vh;overflow:auto"></div>
     </div>
@@ -2261,6 +2266,8 @@ function renderShots(){
   if(!s || !s.plan){
     $("#k-clips").textContent = 0; $("#k-mats").textContent = 0;
     $("#k-total").textContent = "0s"; $("#k-reuse").textContent = 0;
+    $("#k-lock").textContent = 0; $("#k-slow").textContent = "0/0";
+    $("#k-slow").style.color = "";
     wrap.appendChild(mk("div","empty","还没对齐。点右上角「自动对齐」。"));
     return;
   }
@@ -2269,18 +2276,35 @@ function renderShots(){
   $("#k-mats").textContent = p.stats.materials;
   $("#k-total").textContent = p.total.toFixed(1) + "s";
   $("#k-reuse").textContent = p.stats.reuse;
+  $("#k-lock").textContent = p.clips.filter(c=> c.lock).length;
+  // 慢放 / 定格：成片会不会画面发飘、有没有卡住，对齐完就该看得见
+  const nSlow = p.stats.slow || 0, nFreeze = p.stats.freeze || 0;
+  $("#k-slow").textContent = nSlow + "/" + nFreeze;
+  $("#k-slow").style.color = nFreeze ? "var(--bad)" : (nSlow ? "var(--warn)" : "var(--ok)");
+  $("#k-slow").parentElement.title = nFreeze
+    ? "有 " + nFreeze + " 个镜头慢放顶到上限仍补不齐，尾巴会定住——换更长的素材或调高 max_slow"
+    : (nSlow ? "有 " + nSlow + " 个镜头会慢放补时长" : "全程原速，没有慢放也没有定格");
   const dirs = p.stats.dirs || [];
+  if(p.stats.scope_note){
+    const w = mk("div", "warn", p.stats.scope_note);
+    w.style.color = "var(--bad)";
+    w.style.borderColor = "var(--bad)";
+    wrap.appendChild(w);
+  }
   if(dirs.length > 1){
     wrap.appendChild(mk("div", "warn",
       "这批镜头来自 " + dirs.length + " 个目录：" + dirs.join(" · ") +
       " —— 如果只是同一个商品的原片+空镜就没问题，否则检查是不是混了别的素材"));
   }
   const tb = mk("table","shots");
-  tb.innerHTML = "<thead><tr><th style='width:34px'>#</th><th style='width:104px'>时间码</th><th style='width:88px'>素材</th><th>口播</th><th style='width:196px'>标签</th><th style='width:82px'></th></tr></thead>";
+  tb.innerHTML = "<thead><tr><th style='width:34px'>#</th><th style='width:104px'>时间码</th><th style='width:88px'>素材</th><th>口播</th><th style='width:196px'>标签</th><th style='width:132px'></th></tr></thead>";
   const body = document.createElement("tbody");
   p.clips.forEach((c, i)=>{
     const tr = document.createElement("tr");
-    const td0 = document.createElement("td"); td0.className = "tc"; td0.textContent = i+1;
+    if(c.lock) tr.className = "locked";
+    const td0 = document.createElement("td"); td0.className = "tc";
+    td0.textContent = i+1;
+    if(c.lock) td0.title = "已锁定：自动对齐时保留这一镜";
     const td1 = document.createElement("td"); td1.className = "tc";
     td1.textContent = fmtTC(c.start) + " +" + c.dur.toFixed(1);
     const td2 = document.createElement("td");
@@ -2290,6 +2314,7 @@ function renderShots(){
     const td4 = document.createElement("td");
     (c.tags||[]).slice(0,4).forEach(t=> td4.appendChild(mk("span","tag",t)));
     const td5 = document.createElement("td");
+    td5.style.whiteSpace = "nowrap";
     const b = mk("button","g sm","换一个");
     b.onclick = async ()=>{
       b.disabled = true;
@@ -2297,8 +2322,21 @@ function renderShots(){
       b.disabled = false;
       if(r.error){ toast(r.error); return; }
       await reloadProject(); renderShots();
+      // 换完自动上锁，不然一按「自动对齐」就被重挑覆盖
+      toast((r.clip && r.clip.note) || "已换，并锁住这一镜", 2800);
     };
-    td5.appendChild(b);
+    // 锁：手调过的镜头按「自动对齐」不该被冲掉，这是分镜里唯一能保住成果的开关
+    const lk = mk("button", c.lock ? "b sm" : "g sm", c.lock ? "已锁" : "锁定");
+    lk.title = c.lock ? "已锁定：自动对齐会保留这一镜，点一下解锁"
+                     : "锁住这一镜，自动对齐时不重挑";
+    lk.onclick = async ()=>{
+      lk.disabled = true;
+      const r = await api("/api/pipe/lock", {pid:S.pid, idx:S.idx, clip:i, lock: !c.lock});
+      lk.disabled = false;
+      if(r.error){ toast(r.error); return; }
+      await reloadProject(); renderShots();
+    };
+    td5.appendChild(b); td5.appendChild(lk);
     [td0,td1,td2,td3,td4,td5].forEach(td=> tr.appendChild(td));
     body.appendChild(tr);
   });
@@ -2418,7 +2456,7 @@ $("#bm-go").onclick = async ()=>{
   if(!confirm("开始批量出片？\n\n" + idxs.length + " 条脚本 × 每脚本 " + variants + " 版 = " + total + " 条成片\n" +
               "预计 " + mins + " 分钟左右（本机渲染，可以挂着去做别的）\n\n" +
               "配音：" + ($("#bm-tts").value === "1" ? "全部重做" : "缺的才补") + "\n" +
-              "分镜：" + ($("#bm-align").value === "1" ? "每版自动换一批镜头" : "第一版保留已调好的，其余版本仍会换镜头") + "\n" +
+              "分镜：" + ($("#bm-align").value === "1" ? "每版自动换一批镜头" : "第一版保留已调好的，其余版本仍会换镜头") + "（锁住的镜头不动）\n" +
               "BGM：" + bgmTxt)) return;
   $("#bm-go").disabled = true;
   $("#bm-out").innerHTML = "";
