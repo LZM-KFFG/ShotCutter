@@ -615,7 +615,7 @@ h1,h2,h3{font-family:var(--display);letter-spacing:.01em}
         <div><label class="f">配音音量 <b id="voice-vol-v">1.00</b></label>
           <input type="range" id="voice-vol" min="0.2" max="2" step="0.02" value="1" style="width:100%"></div>
         <div><label class="f">BGM 音量 <b id="bgm-vol-v">0.10</b></label>
-          <input type="range" id="bgm-vol" min="0" max="0.6" step="0.01" style="width:100%"></div>
+          <input type="range" id="bgm-vol" min="0" max="0.8" step="0.01" style="width:100%"></div>
         <div><label class="f">淡入淡出</label>
           <select id="bgm-fade">
             <option value="0">不淡</option><option value="0.5">0.5 秒</option>
@@ -2778,8 +2778,18 @@ $("#btn-bgm-add").onclick = async ()=>{
 
 /* 试听混音：当前脚本配音 + BGM 按当前音量/淡入淡出混 20s */
 let mixUrl = null;
-async function mixPreview(bgm, note, onlineFn){
+let MIX_LAST = null, MIX_TIMER = null;
+function scheduleRemix(){
+  if(!MIX_LAST) return;
+  const a = $("#mix-audio");
+  if(!a.getAttribute("src")) return;
+  $("#mix-msg").textContent = "按新参数重混中…";
+  clearTimeout(MIX_TIMER);
+  MIX_TIMER = setTimeout(()=> mixPreview(MIX_LAST.bgm, MIX_LAST.note, MIX_LAST.onlineFn, true), 550);
+}
+async function mixPreview(bgm, note, onlineFn, keepPos){
   const btn = $("#btn-mix-play"), msg = $("#mix-msg"), a = $("#mix-audio");
+  const pos = keepPos ? (a.currentTime || 0) : 0;
   if(!S.pid){ toast("先选一个项目"); return; }
   const cur = scriptAt(S.idx);
   if(!cur || !(cur.tts || {}).audio){ toast("这条脚本还没配音——先在第 4 步「配音」", 4000); return; }
@@ -2801,8 +2811,19 @@ async function mixPreview(bgm, note, onlineFn){
     if(mixUrl) URL.revokeObjectURL(mixUrl);
     mixUrl = URL.createObjectURL(blob);
     a.src = mixUrl;
+    if(pos > 0.2){
+      a.onloadedmetadata = ()=>{
+        try{ if(pos < (a.duration || 0) - 0.4) a.currentTime = pos; }catch(e){}
+        a.onloadedmetadata = null;
+      };
+    }
     a.play().catch(()=>toast("浏览器不允许自动播放，点混音播放器上的 ▶ 试试"));
-    if(vlabel) msg.textContent = (msg.textContent ? msg.textContent + " · " : "") + "人声用的是" + vlabel;
+    MIX_LAST = {bgm, note, onlineFn};
+    // 把这次混音用的音量写出来，用户能确认参数确实带进去了
+    const lvl = " · 配音 " + Math.round((+$("#voice-vol").value || 0) * 100) +
+                "% / BGM " + Math.round((+$("#bgm-vol").value || 0) * 100) + "%";
+    msg.textContent = (msg.textContent || "") + lvl;
+    if(vlabel) msg.textContent += " · 人声用的是" + vlabel;
   }catch(e){
     toast("试听失败：" + e.message);
   }finally{
@@ -2823,11 +2844,8 @@ $("#btn-mix-play").onclick = ()=>{
   mixPreview(bgm, "");
 };
 ["#bgm-vol", "#voice-vol", "#bgm-fade"].forEach(id=>{
-  ["input", "change"].forEach(ev=>{
-    $(id).addEventListener(ev, ()=>{
-      if($("#mix-audio").getAttribute("src")) $("#mix-msg").textContent = "参数变了，重新点「试听混音」听新的效果";
-    });
-  });
+  // 拖滑杆直接按新参数重混，不再只弹一行提示
+  ["input", "change"].forEach(ev=> $(id).addEventListener(ev, scheduleRemix));
 });
 
 /* 在线找曲（Incompetech，CC-BY 4.0） */
