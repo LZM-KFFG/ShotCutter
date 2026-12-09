@@ -3589,6 +3589,9 @@ def bgm_by_name(name: str, cfg: dict | None = None) -> str:
 
 
 def _ass_escape(t: str) -> str:
+    # 换行必须换成空格：ASS 一条 Dialogue 只能占一行，文案里混进 \n（手改稿、粘贴）
+    # 会把后面的事件行一起搞坏，libass 直接整段不显示。
+    t = str(t or "").replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     return t.replace("{", "（").replace("}", "）").replace("\\", "／")
 
 
@@ -3657,6 +3660,35 @@ def hook_text(project: dict, script: dict, cfg: dict) -> str:
     return "｜".join(x for x in (pname, script.get("angle_label") or "") if x)[:24]
 
 
+def _tidy_cues(cues: list[dict], min_dur: float = 0.15) -> list[dict]:
+    """把字幕时间轴压平：相邻两条绝不允许重叠。
+
+    libass 会把「时间上压在一起的两条同位置字幕」自动往上顶一行，成片里看到的
+    就是字幕一会儿贴底边、一会儿跳高半行——批量出片时长短不一，跳得尤其明显。
+    ASR 给的句子本来就是首尾相接甚至互相压着（上一句 end 大于下一句 start），
+    再经 _split_cues 一拆，重叠必然出现。这里统一收口：后一条的开头把前一条的
+    结尾砍掉；砍到剩不下 min_dur 就把前一条丢掉（那半句基本已经读完了，
+    留着只会和后面那条叠字）。
+    """
+    out: list[dict] = []
+    for c in sorted((dict(x) for x in cues),
+                    key=lambda x: (float(x["start"]), float(x["end"]))):
+        st, en = float(c["start"]), float(c["end"])
+        if en - st < min_dur:
+            continue                       # 零长 / 极短，画出来就是一帧闪字
+        while out and st < out[-1]["end"]:
+            prev = out[-1]
+            cut = round(st - 0.004, 3)     # 留 4ms 缝，避免首尾相接仍被判碰撞
+            if cut - prev["start"] >= min_dur:
+                prev["end"] = cut
+                break
+            out.pop()
+        if out and st < out[-1]["end"]:
+            st = out[-1]["end"]
+        out.append({"start": round(st, 3), "end": round(en, 3), "text": c["text"]})
+    return out
+
+
 def sub_plan(project: dict, script: dict, cfg: dict) -> dict:
     """把字幕拆成「封面黄字幕 + 逐条单行字幕」。渲染和预览共用同一份结果，改完立刻能对得上。"""
     v = cfg["video"]
@@ -3684,7 +3716,7 @@ def sub_plan(project: dict, script: dict, cfg: dict) -> dict:
         if txt:
             dur = max(0.5, min(15.0, float(v.get("hook_dur") or 3.2)))
             hook = {"start": 0.0, "end": round(dur, 3), "text": txt}
-    return {"hook": hook, "cues": cues, "max_chars": max_chars}
+    return {"hook": hook, "cues": _tidy_cues(cues), "max_chars": max_chars}
 
 
 def build_ass(project: dict, script: dict, cfg: dict) -> Path:
@@ -3693,6 +3725,7 @@ def build_ass(project: dict, script: dict, cfg: dict) -> Path:
     size = int(v.get("sub_size") or 62)
     font = v.get("sub_font") or "Microsoft YaHei"
     mv = int(H * float(v.get("sub_margin") or 0.17))
+    hmv = int(H * 0.10)
     outline = float(v.get("sub_outline") or 3.0)
     hsize = int(v.get("hook_size") or round(size * 1.1))
     out = project_dir(project["id"]) / ("sub_%d.ass" % int(script.get("idx", 0)))
@@ -3710,16 +3743,21 @@ Style: Hook,%s,%d,&H0000E1FF,&H000000FF,&H00141414,&HA0000000,-1,0,0,0,100,100,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-""" % (W, H, font, size, outline, mv, font, hsize, outline + 0.6, int(H * 0.10))
+""" % (W, H, font, size, outline, mv, font, hsize, outline + 0.6, hmv)
     plan = sub_plan(project, script, cfg)
+    # 每条事件都显式带 \an + \pos，把落点钉死在像素上。
+    # 只靠样式里的 Alignment+MarginV 时，libass 一旦判定两条事件「时间重叠」就会
+    # 把后一条往上顶一行避让（实测：带 \pos 的事件不参与这套避让），
+    # 于是同一部片子里字幕在「贴底边」和「高半行」之间来回跳。
+    # 时间轴那边已经由 _tidy_cues 压平，这里再加一道锁，双保险。
     rows = []
     if plan["hook"]:
         hk = plan["hook"]
-        rows.append("Dialogue: 1,%s,%s,Hook,,0,0,0,,%s" % (
-            _tc(hk["start"]), _tc(hk["end"]), _wrap(hk["text"], 13)))
+        rows.append("Dialogue: 1,%s,%s,Hook,,0,0,0,,{\\an8\\pos(%d,%d)}%s" % (
+            _tc(hk["start"]), _tc(hk["end"]), W // 2, hmv, _wrap(hk["text"], 13)))
     for c in plan["cues"]:
-        rows.append("Dialogue: 0,%s,%s,Sub,,0,0,0,,%s" % (
-            _tc(c["start"]), _tc(c["end"]), _ass_escape(c["text"])))
+        rows.append("Dialogue: 0,%s,%s,Sub,,0,0,0,,{\\an2\\pos(%d,%d)}%s" % (
+            _tc(c["start"]), _tc(c["end"]), W // 2, H - mv, _ass_escape(c["text"])))
     out.write_text(head + "\n".join(rows) + "\n", encoding="utf-8")
     return out
 
