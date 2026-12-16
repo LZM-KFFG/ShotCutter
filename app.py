@@ -1724,7 +1724,10 @@ def hd_worker(p: dict):
             target = tmp
         rc = _hd_exec(hd_build_command(p, inp, target, "upscale"), "upscale")
         if not _hd_output_ok(target):
-            raise RuntimeError("放大阶段失败，退出码 %s，没有生成有效文件" % rc)
+            _nv = str(p.get("codec") or "hevc_nvenc")
+            raise RuntimeError("放大阶段失败，退出码 %s，没有生成有效文件%s" % (
+                rc, "（编码器 %s 需要 NVIDIA 显卡；非 N 卡请把编码器改成 H.264/HEVC 软编）" % _nv
+                if _nv.endswith("_nvenc") else ""))
         if rc != 0:
             # video2x 正常写完后也可能崩在退出码上，但被取消的半成品时长会短一截，
             # 拿输出时长对比输入时长区分这两种情况。

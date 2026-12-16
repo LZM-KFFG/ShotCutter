@@ -415,10 +415,17 @@ fillModels();
 (async function init(){
   const info = await api("/api/hd/info").catch(() => null);
   if(info){
-    if(info.gpus && info.gpus.length){
-      $("#gpuInfo").textContent = "GPU：" + info.gpus.map(g => g.name).join(" · ");
+    const gpus = info.gpus || [];
+    // 前两个编码器是 N 卡专用（NVENC）；AMD/Intel/没卡还留着 hevc_nvenc，一点开始就报编码器不可用
+    const hasNv = gpus.some(g => /nvidia|geforce|rtx|gtx|quadro|tesla/i.test(g.name || ""));
+    if(gpus.length){
+      $("#gpuInfo").textContent = "GPU：" + gpus.map(g => g.name).join(" · ");
     } else {
       $("#gpuInfo").textContent = "没探测到 GPU，将走 CPU（非常慢）";
+    }
+    if(!hasNv){
+      $("#codec").value = "libx264";
+      $("#gpuInfo").textContent += " · 非 N 卡：编码已自动改为 H.264 软编";
     }
     if(!info.video2x){
       const w = $("#warnBox"); w.hidden = false;

@@ -139,6 +139,30 @@ curl -s http://127.0.0.1:8777/api/sub/info              :: gpu 字段（有 N �
 - AGPL-3.0：对外分发任何二进制/安装包，必须随包带上 `LICENSE` 并提供源码获取方式（`pack.py` 已带 `LICENSE`/`CLA.md`/`AGENTS.md`，改打包清单时别弄丢）。外部 PR 先签 [CLA](CLA.md)。
 - 不碰用户运行时数据：`_work/`（素材池/项目/成片/ASR 缓存）、`pipeline.json` 里的本机路径。部署/更新过程中不需要也不应该删它们。
 
+### 6. 换机器 / 给别人用：本地模型和显卡不是必须的
+
+**本地大模型（llama.cpp gguf 或任何 OpenAI 兼容 API）是纯可选项**，不配也能用全部功能，只有两处降级：
+
+| 功能 | 没配大模型时 | 已配大模型时 |
+|---|---|---|
+| 写脚本 / 挑句 / 补句（`gen_scripts` / `director`） | 走 `template_script` 模板，能出片；文案质量一般 | 大模型生成 |
+| 素材打标（`tag_worker`） | 只算视觉特征（亮度/饱和/暖色/细节/动态），无语义标签 | 另加画面语义标签（需视觉模型） |
+| 其余全部（切割、转写、对齐、字幕、BGM、合成、体检、去字幕、超分、去重、打包） | 不受影响 | 不受影响 |
+
+配置入口：设置里的接口地址（本地 llama.cpp / Ollama / LM Studio 或云端 Key）留空即可；状态看
+`/api/pipe/llm/status`（或页面芯片「无模型 · 脚本走模板」）。`llm_ready(cfg)` 为 False 时上面两处自动回落，**不要**让它们变成硬报错。
+
+**显卡不一样时各功能的真实依赖**：
+
+| 功能 | NVIDIA | AMD / Intel / 无独显 | 代码位置 |
+|---|---|---|---|
+| 转写 faster-whisper | 可选 `director.asr_device=cuda`（快约 4 倍） | 默认 `cpu` 就能跑，只是慢；cuda 失败自动回落 cpu | `director.transcribe_file` |
+| 字幕去除 VSR | `CUDAExecutionProvider`（GPU） | 走 `CPUExecutionProvider`，能跑、慢很多；页面会显示 CPU | VSR `hardware_accelerator` |
+| 视频变高清 video2x | `hevc_nvenc` / `h264_nvenc` 硬编 | 需要 Vulkan 驱动；编码器必须软编（`libx264`/`libx265`）——页面会按 `video2x -l` 列出的 GPU 自动切到 `libx264` 并提示；强行选 nvenc 会报错并提示改软编 | `web/hd.html` init、`app.hd_worker` |
+| 切割 / 打标特征 / 对齐 / 字幕 / 合成 / 体检 / 去重 | CPU | CPU | 无显卡依赖 |
+
+所以给别人部署时：**不要求有本地模型、不要求是 N 卡**；唯一要记住的是非 N 卡上超分页面会自动用软编，慢但能跑。
+
 ## 改代码的常见动作
 
 **加一个页面**：`web/xxx.html` → `app.py` 的 `do_GET` 加 `elif u.path in ("/xxx", "/xxx.html")` → 首页 `web/home.html` 加入口。
