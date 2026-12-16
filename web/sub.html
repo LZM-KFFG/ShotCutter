@@ -584,6 +584,25 @@ async function poll(){
   try{ paint(await api("/api/sub/status")); }catch(e){ /* 下轮再试 */ }
 }
 
+/* 进度轮询：后台标签页会被浏览器节流（闲置几分钟后定时器可能一分钟才跑一次），
+   切回来还停在旧进度上要等下一次 tick。所以可见性/焦点/bfcache 恢复时立刻拉一次，
+   并把定时器重开，节奏从这一刻重新算。 */
+const POLL_MS = 1500;
+function startPolling(){
+  clearInterval(state.timer);
+  state.timer = setInterval(poll, POLL_MS);
+}
+function kickPoll(){
+  if(document.visibilityState === "hidden") return;
+  poll();
+  startPolling();
+}
+document.addEventListener("visibilitychange", () => {
+  if(document.visibilityState === "visible") kickPoll();
+});
+window.addEventListener("focus", kickPoll);
+window.addEventListener("pageshow", kickPoll);   // 从 bfcache 返回
+
 async function start(){
   const inp = $("#input").value.trim();
   if(!inp){ setMsg("先选一个视频", "err"); return; }
@@ -788,7 +807,7 @@ document.querySelectorAll("[data-preset]").forEach(b =>
     w.textContent = "找不到 VSR 引擎：" + info.root + " —— 请确认 D:\\Tools\\VSR 目录还在。";
   }
   poll();
-  state.timer = setInterval(poll, 1500);
+  startPolling();
 })();
 </script>
 </body>
