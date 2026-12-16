@@ -22,6 +22,7 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -81,6 +82,9 @@ DEFAULT_CFG = {
         #   -ub 32    必须为 32。llama.cpp 默认 512 会让 --moe-cache-mib 完全不生效
         #             （实测同一模型 512 下 15 tok/s，32 下 45 tok/s）。
         "local_dir": "", "local_model": "", "local_port": 9931,
+        # 注意：MoE 专属参数（-cmoe / --moe-cache-mib）只对专家模型有效，
+        # dense 模型带上会直接 "MoE cache requires a MoE model" 起不来。
+        # 启动前 _fit_extra_to_model() 会按 gguf 元数据自动摘掉不匹配的那些。
         "local_extra": ("-c 32768 -ub 32 -cmoe --moe-cache-mib 10240 "
                         "--cache-type-k q8_0 --cache-type-v q8_0 --parallel 1"),
     },
@@ -1770,6 +1774,120 @@ def _extra_has_mmproj(extra: str) -> bool:
     return "--mmproj" in (extra or "")
 
 
+# ---------------------------------------------------------------- 启动参数按模型类型纠偏
+# local_extra 是人手填的一整串，很容易从别的模型的启动脚本里整段粘过来。
+# 事故现场：Qwen3-VL-30B-A3B（MoE）的 "-cmoe --moe-cache-mib 10240" 留在配置里，
+# 模型换成了 Qwen3.5-0.8B（dense），llama.cpp 直接
+#   E llama_init_from_model: failed to initialize the context: MoE cache requires a MoE model
+# 然后退出码 1、界面只显示「启动失败」。这里按 gguf 元数据判断是不是 MoE，
+# 不是 MoE 就把这几个只对专家模型有效的参数摘掉，避免再被同一块石头绊倒。
+
+_MOE_FLAGS_BOOL = {"-cmoe", "--cpu-moe"}
+_MOE_FLAGS_NUM = {"-ncmoe", "--n-cpu-moe", "--moe-cache-mib", "--moe-cache-cpu-share"}
+_GGUF_SCALAR = {0: ("<B", 1), 1: ("<b", 1), 2: ("<H", 2), 3: ("<h", 2),
+                4: ("<I", 4), 5: ("<i", 4), 6: ("<f", 4), 7: ("<B", 1),
+                10: ("<Q", 8), 11: ("<q", 8), 12: ("<d", 8)}
+
+
+def _gguf_read_value(f, t: int):
+    """按类型读/跳过一个 gguf kv 值。字符串和数组返回 None，标量返回数值。"""
+    if t == 8:                                     # string
+        f.seek(struct.unpack("<Q", f.read(8))[0], 1)
+        return None
+    if t == 9:                                     # array
+        at = struct.unpack("<I", f.read(4))[0]
+        cnt = struct.unpack("<Q", f.read(8))[0]
+        if cnt > 1000000:
+            raise ValueError("gguf array too long")
+        for _ in range(cnt):
+            _gguf_read_value(f, at)
+        return None
+    fmt, size = _GGUF_SCALAR.get(t, ("", 0))
+    if not size:
+        raise ValueError("unknown gguf value type %d" % t)
+    raw = f.read(size)
+    if len(raw) != size:
+        raise ValueError("truncated")
+    return None if t == 7 else struct.unpack(fmt, raw)[0]
+
+
+def _gguf_is_moe(path: str | Path) -> bool | None:
+    """True=MoE / False=dense / None=元数据读不出来（文件不在这、格式不认识等）。
+
+    只看 kv 段里的 "<arch>.expert_count"，不读 tensor，几百 KB 就够，秒回。
+    """
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return None
+            ver = struct.unpack("<I", f.read(4))[0]
+            if ver == 1:
+                _, n_kv = struct.unpack("<II", f.read(8))
+            else:
+                _, n_kv = struct.unpack("<QQ", f.read(16))
+            if n_kv > 100000:
+                return None
+            experts = 0
+            for _ in range(n_kv):
+                klen = struct.unpack("<Q", f.read(8))[0]
+                if klen > 4096:
+                    return None
+                key = f.read(klen).decode("utf-8", "replace")
+                val = _gguf_read_value(f, struct.unpack("<I", f.read(4))[0])
+                if isinstance(val, int) and key.endswith("expert_count"):
+                    experts = max(experts, val)
+            return experts > 0
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _name_looks_moe(model: str) -> bool:
+    """元数据读不出来时按文件名兜底：Qwen3-30B-A3B / *-moe-* 这类是 MoE。"""
+    n = Path(model).name.lower()
+    return bool(re.search(r"moe|[-_]a\d+(?:\.\d+)?b(?:[-_.]|$)", n))
+
+
+def _strip_moe_flags(args: list[str]) -> tuple[list[str], list[str]]:
+    """摘掉 MoE 专属参数，返回 (剩下的参数, 被摘掉的参数)。兼容 --x=1 写法。"""
+    out: list[str] = []
+    dropped: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        name = a.split("=", 1)[0]
+        if name in _MOE_FLAGS_BOOL:
+            dropped.append(a)
+            i += 1
+        elif name in _MOE_FLAGS_NUM:
+            dropped.append(a)
+            if "=" not in a and i + 1 < len(args):
+                dropped.append(args[i + 1])
+                i += 2
+            else:
+                i += 1
+        else:
+            out.append(a)
+            i += 1
+    return out, dropped
+
+
+def _fit_extra_to_model(extra: str, model: str) -> str:
+    """按模型是 dense 还是 MoE 校准启动参数：dense 模型不能带 MoE 专属参数。"""
+    if not (extra or "").strip() or not model:
+        return extra
+    moe = _gguf_is_moe(model)
+    if moe is None:
+        moe = _name_looks_moe(model)
+    if moe:
+        return extra
+    kept, dropped = _strip_moe_flags(_split_args(extra))
+    if not dropped:
+        return extra
+    print("[llama] %s 不是 MoE 模型，已自动摘掉 MoE 专属参数：%s"
+          % (Path(model).name, " ".join(dropped)), flush=True)
+    return " ".join(kept)
+
+
 def find_llama() -> dict:
     """定位 llama-server.exe 和要加载的 gguf（留空就挑 models 里最大的）。"""
     c = local_cfg()
@@ -1820,7 +1938,8 @@ def find_llama() -> dict:
     if model and not _extra_has_mmproj(c["extra"]):
         mmproj = _find_mmproj(model)
     return {"ok": bool(exe and model), "exe": exe, "model": model,
-            "mmproj": mmproj, "port": c["port"], "extra": c["extra"], "dir": base_dir}
+            "mmproj": mmproj, "port": c["port"],
+            "extra": _fit_extra_to_model(c["extra"], model), "dir": base_dir}
 
 
 def _pid_on_port(port: int) -> int:
@@ -1837,6 +1956,17 @@ def _pid_on_port(port: int) -> int:
     return 0
 
 
+def _extra_mmproj(extra: str) -> str:
+    """从额外参数里抠出 --mmproj 的值。写在 extra 里时 _find_mmproj 不管，界面会误报「只能读文字」。"""
+    toks = _split_args(extra)
+    for i, a in enumerate(toks):
+        if a == "--mmproj" and i + 1 < len(toks):
+            return toks[i + 1]
+        if a.startswith("--mmproj="):
+            return a.split("=", 1)[1]
+    return ""
+
+
 def local_status() -> dict:
     c = local_cfg()
     port = c["port"]
@@ -1844,13 +1974,15 @@ def local_status() -> dict:
     alive = proc is not None and (proc.poll() is None)
     ready = local_health(port)
     info = find_llama()
+    # 视觉投影层可能来自自动配套，也可能手写在「额外参数」里，两边都要认
+    mp = info.get("mmproj") or _extra_mmproj(info.get("extra") or "")
     out = {
         "ok": True, "ready": ready, "alive": alive, "port": port,
         "pid": proc.pid if alive else 0,
         "elapsed": round(time.time() - LOCAL_STATE["t0"], 1) if (alive and LOCAL_STATE.get("t0")) else 0.0,
         "exe": info["exe"], "model": Path(info["model"]).name if info["model"] else "",
-        "mmproj": Path(info["mmproj"]).name if info.get("mmproj") else "",
-        "vision": bool(info.get("mmproj")),
+        "mmproj": Path(mp).name if mp else "",
+        "vision": bool(mp),
         "dir": info["dir"], "found": info["ok"],
     }
     if ready:
