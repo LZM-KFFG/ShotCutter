@@ -56,6 +56,89 @@ start.bat                          :: 前台启动，浏览器开 127.0.0.1:8777
 
 ffmpeg 查找顺序：`.venv\Scripts\ffmpeg.exe` → `tools\ffmpeg.exe` → 项目根目录 → PATH。
 
+## 部署 / 交付给别的电脑（Agent 专用）
+
+没有数据库、没有 Docker、没有前端构建、没有守护进程。整个"部署"就是一个 Windows 进程监听
+`127.0.0.1:8777`（被占用自动往后顺延），浏览器是界面。只有两种场景：**本机更新**、**打包拷去新机器**。
+
+### 1. 本机更新（最常见）
+
+```bat
+git pull
+.venv\Scripts\python.exe -m pip install -r requirements.txt   :: 只有 requirements.txt 变了才需要
+```
+
+- 改了后端（`app.py` / `pipeline.py` / `director.py` / `qc.py` / `vsr_runner.py`）**必须重启服务才生效**：
+  `serve.bat` 起后台版，退出用网网页页脚「退出服务」或 `ShotCutter.exe --stop`，再 `start.bat` / `serve.bat`。
+- 只改 `web/*.html` 不用重启，浏览器 **Ctrl+F5 硬刷新**即可（静态文件有缓存）。
+- 重启前先确认没任务在跑（页面进度条，或 `curl -s http://127.0.0.1:8777/api/sub/status`、`/api/hd/status`）。
+  `/api/shutdown` 在忙时会返回 400 拒绝退出；别为了重启把用户正在跑的渲染/去字幕掐掉。
+- 对外报告里不要写「服务已重启生效」除非你真的重启过并验证了 `/api/health`。
+
+### 2. 打包（在新机器上部署）
+
+只在本机执行（需已有 `.venv`，且 `wheels/` 存在）。产物全在 `dist/`（**不入库**）：
+
+| 命令 | 产物 | 目标机器要求 |
+|---|---|---|
+| `.venv\Scripts\python.exe pack.py` | `dist\ShotCutter-portable`（约 1.5GB：代码 + `wheels/` 离线依赖 + `安装.bat`） | Python 3.10~3.13，离线装依赖约 1 分钟 |
+| 追加 `--zip` | 再压成 zip | 同上 |
+| 追加 `--refresh` | 重新下 wheel | 只有 requirements 变了才用 |
+| 追加 `--exe` | 附带单文件 `ShotCutter.exe` 启动器（后台起服务 + 开浏览器） | 同上 |
+| `--only-embed`（或 `--embed`） | `dist\ShotCutter-免安装`（约 2.6GB：内嵌 Python 3.13.14 + site-packages + ffmpeg） | 什么都不用装，双击 `ShotCutter.exe` / `启动.bat` |
+
+打包前必查（按顺序）：
+
+1. `.venv\Scripts\python.exe tests\test_scope.py` 全绿。
+2. **新增/改名了根目录代码文件 → 更新 `pack.py` 的 `CODE_FILES` / `CODE_DIRS`**，否则包里没有它，新机器装完直接 ImportError。`tests/` 不进包。
+3. 代码里没有写死本机路径/密钥（配置只走 `pipeline.json`；包里那份是干净默认值）。
+4. **不要把 `.venv/` 拷进包**：`pyvenv.cfg` 绑死本机的 base Python 路径，换机器必炸。包里的 `安装.bat` / `setup_env.py` 现场重建。之前有人把 nvidia DLL 拷进 `.venv\Scripts` 白占 2.3GB 也没用——正确做法是 `director._add_cuda_dll_dirs()` 往 PATH 里加。
+5. `dist/`、`_work/`、`pipeline.json`、`__pycache__/` 不要提交。
+6. 打包在受限沙箱里可能被拦（`rmtree` 删大量文件）；`pack.py` 在这台机器上由用户自己跑，Agent 只改脚本、不要让用户重装环境。
+
+新机器怎么装（写进交接说明时照抄）：
+
+```bat
+:: 便携版：解压 → 双击 安装.bat（离线装依赖）→ 双击 启动.bat（或 ShotCutter.exe）
+:: 免安装版：解压 → 双击 ShotCutter.exe（或 启动.bat），不装 Python
+```
+
+外置引擎不进包，由目标机器自己放好并在 `pipeline.json` 指路径：
+
+| 引擎 | 默认/查找位置 | 配置项 |
+|---|---|---|
+| ffmpeg | `.venv\Scripts\ffmpeg.exe` → `tools\ffmpeg.exe` → 根目录 → PATH | — |
+| 视频变高清（video2x/VideoUpscaler） | `D:\VideoUpscaler`，否则 `tools\VideoUpscaler` | `upscale.root` |
+| 字幕去除（VSR 1.4.0） | `D:\Tools\VSR140` | `desub.root` |
+
+### 3. 部署后验收（在目标机器上做，不能只看进程起来了）
+
+```bat
+curl -s http://127.0.0.1:8777/api/health              :: 要 ok:true
+curl -s -o NUL -w "%{http_code}" http://127.0.0.1:8777/api/health   :: 200
+:: 六个页面都要 200：/  /cutter  /sub  /hd  /one  /pipeline
+curl -s "http://127.0.0.1:8777/api/sub/frame?path=<一条真实视频>&t=1" -o t.jpg   :: 抽帧出图
+curl -s http://127.0.0.1:8777/api/sub/info              :: gpu 字段（有 N 卡应带型号）
+```
+
+然后拿 10 秒以内的片子把「字幕去除」或「一键出片」真跑通一条。**接口 200 不等于能干活**——历史事故都是
+接口通但解释器/引擎路径不对（系统 Python 没装 faster-whisper、VSR 缺 `QPT_MODE=Running`、外置引擎不在），
+真跑一条才算验收。
+
+### 4. 服务怎么起停
+
+- 前台：`start.bat`（= `.venv\Scripts\python.exe app.py`）；调试：`.venv\Scripts\python.exe app.py 8777 --no-browser`。
+- 后台常驻：`serve.bat`（= `launch.py`，`DETACHED_PROCESS`，关终端不死）。端口已被占视为已在运行，直接退出。
+- 退出：网页页脚「退出服务」（`GET /api/shutdown`，仅 127.0.0.1 且无任务在跑）、或 `ShotCutter.exe --stop`。
+- `launcher.py` 的 `--headless`（不开浏览器，自测用）、`--stop` 保留；沙箱里 `CREATE_BREAKAWAY_FROM_JOB` 会报
+  WinError 5，里面已有三级 flags 回退，别删。
+
+### 5. 部署红线
+
+- 只监听 `127.0.0.1`，没有登录/鉴权体系。要暴露到局域网或公网，**先加鉴权**；禁止直接 `--host 0.0.0.0` 或拿 frp 内网穿透裸奔。
+- AGPL-3.0：对外分发任何二进制/安装包，必须随包带上 `LICENSE` 并提供源码获取方式（`pack.py` 已带 `LICENSE`/`CLA.md`/`AGENTS.md`，改打包清单时别弄丢）。外部 PR 先签 [CLA](CLA.md)。
+- 不碰用户运行时数据：`_work/`（素材池/项目/成片/ASR 缓存）、`pipeline.json` 里的本机路径。部署/更新过程中不需要也不应该删它们。
+
 ## 改代码的常见动作
 
 **加一个页面**：`web/xxx.html` → `app.py` 的 `do_GET` 加 `elif u.path in ("/xxx", "/xxx.html")` → 首页 `web/home.html` 加入口。
